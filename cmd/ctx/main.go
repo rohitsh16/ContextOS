@@ -19,11 +19,13 @@ import (
 	"contextos/internal/hook"
 	"contextos/internal/integrations"
 	"contextos/internal/model"
+	"contextos/internal/playbook"
 	"contextos/internal/report"
 	"contextos/internal/retrieval"
 	"contextos/internal/router"
 	"contextos/internal/saas/client"
 	"contextos/internal/server"
+	"contextos/internal/sleeptime"
 	"contextos/internal/store"
 	"contextos/internal/ui"
 )
@@ -70,6 +72,10 @@ func main() {
 	reportFormat := fs.String("report", "", "report format: markdown or json (alias for -format)")
 	remoteServer := fs.String("server", "", "remote ContextOS SaaS Gateway URL (or CONTEXTOS_URL)")
 	remoteKey := fs.String("api-key", "", "API key for remote ContextOS SaaS Gateway (or CONTEXTOS_API_KEY)")
+	action := fs.String("action", "list", "playbook action: list, add, helpful, harmful, render")
+	section := fs.String("section", "strategy", "playbook section: strategy, constraint, pitfall, verification")
+	prewarm := fs.Bool("prewarm", true, "pre-warm active context cache during ctx sleep")
+	optimize := fs.Bool("optimize", true, "optimize Dream-RSI policy from real traces during ctx sleep")
 
 	args := os.Args[2:]
 	if sub == "bench" && len(args) > 0 {
@@ -559,6 +565,45 @@ func main() {
 			die(e)
 		}
 		printJSON(map[string]any{"ok": true})
+	case "sleep":
+		opts := sleeptime.DefaultOptions()
+		opts.Prewarm = *prewarm
+		opts.Optimize = *optimize
+		opts.Budget = *budget
+		printJSON(sleeptime.RunCycle(s, opts))
+	case "playbook":
+		pb, err := playbook.Load(s.Repo.Path)
+		if err != nil {
+			die(err)
+		}
+		switch strings.ToLower(*action) {
+		case "list":
+			printJSON(pb.ActiveBullets())
+		case "render":
+			fmt.Println(pb.Render(*budget))
+		case "add", "helpful", "reinforce", "harmful", "penalize":
+			opAction := strings.ToLower(*action)
+			if opAction == "helpful" {
+				opAction = "reinforce"
+			} else if opAction == "harmful" {
+				opAction = "penalize"
+			}
+			rep := pb.ApplyDeltas([]playbook.DeltaOp{{
+				Action:      opAction,
+				ID:          *id,
+				Section:     playbook.Section(*section),
+				Content:     *content,
+				OriginEvent: "user_turn",
+				Authority:   "user",
+				Revision:    s.Repo.Revision,
+			}})
+			if err := pb.Save(s.Repo.Path); err != nil {
+				die(err)
+			}
+			printJSON(rep)
+		default:
+			die(fmt.Errorf("unknown playbook action: %s", *action))
+		}
 	case "report", "publish":
 		rep, err := report.Generate(s)
 		if err != nil {
@@ -806,6 +851,8 @@ Commands:
   ctx resume     -repo PATH                             Recover active work state
   ctx handoff    -repo PATH -task '...' -target AGENT   Cross-agent context handoff
   ctx invalidate -repo PATH -id MEMORY_ID               Invalidate stale memory
+  ctx playbook   -repo PATH [-action list|add|helpful|harmful|render] Manage evolving ACE playbook
+  ctx sleep      -repo PATH [-prewarm] [-optimize]      Run offline sleep-time consolidation
   ctx gc         -repo PATH [-keep-days 30] [-dry-run]  Garbage collect expired cache & traces
   ctx migrate    -to file|sqlite [-from file|sqlite]    Transfer data between storage engines
   ctx work       -repo PATH -title "..."                Start a work item
@@ -845,6 +892,8 @@ _ctx() {
         'resume:Recover active work state'
         'handoff:Cross-agent context handoff'
         'invalidate:Invalidate stale memory'
+        'playbook:Manage evolving ACE playbook'
+        'sleep:Run offline sleep-time consolidation'
         'gc:Garbage collect expired cache and traces'
         'migrate:Transfer data between storage engines'
         'work:Start a work item'
@@ -872,7 +921,7 @@ _ctx "$@"`)
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="init index remember plan retrieve resume handoff invalidate gc migrate work session event stats route install setup uninstall doctor completion report publish audit bench ui dashboard"
+    opts="init index remember plan retrieve resume handoff invalidate playbook sleep gc migrate work session event stats route install setup uninstall doctor completion report publish audit bench ui dashboard"
 
     if [[ ${COMP_CWORD} -eq 1 ]] ; then
         COMPREPLY=( $(compgen -W "${opts}" -- ${cur}) )

@@ -229,3 +229,56 @@ func TestAutoPruneFeatureFlag(t *testing.T) {
 		t.Fatal("expected DryRun = true")
 	}
 }
+
+func TestPlanMergesDurableMemoriesWithCodeMatches(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "ctx.db")
+	if err := runGit(root, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(root, "config", "user.email", "test@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(root, "config", "user.name", "Test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "payment.go"), []byte("package main\nfunc ProcessPayment() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(root, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(root, "commit", "-qm", "init"); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := New(dbPath, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Index(); err != nil {
+		t.Fatal(err)
+	}
+	mem, err := s.Remember("constraint", "Always use idempotency keys in ProcessPayment", "user", "repo", "", 0.98, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := s.Plan("ProcessPayment", "gpt-5.3-codex", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundCode, foundMem bool
+	for _, c := range p.StablePrefix {
+		if c.ID == mem.ID {
+			foundMem = true
+		}
+		if c.Kind == "file" || c.Kind == "function" {
+			foundCode = true
+		}
+	}
+	if !foundCode || !foundMem {
+		t.Fatalf("expected both code AST and durable constraint in StablePrefix, got code=%v mem=%v prefix=%+v", foundCode, foundMem, p.StablePrefix)
+	}
+}

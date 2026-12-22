@@ -23,10 +23,12 @@ import (
 	"contextos/internal/indexer"
 	"contextos/internal/model"
 	"contextos/internal/planning"
+	"contextos/internal/playbook"
 	"contextos/internal/retrieval"
 	"contextos/internal/router"
 	"contextos/internal/state"
 	"contextos/internal/store"
+	"contextos/internal/temporal"
 	"contextos/internal/textutil"
 )
 
@@ -382,9 +384,11 @@ func (s *Service) Remember(kind, content, authority, scope, workID string, confi
 		Scope:             scope,
 		ValidFromRevision: s.Repo.Revision,
 		Authority:         authority,
+		SourceTrust:       string(extractor.ClassifyOrigin(authority)),
 		Confidence:        confidence,
 		TokenCost:         t,
 	}
+	temporal.EnsureBiTemporalDefaults(&mem, time.Now().UTC())
 	return s.Store.Remember(s.RepoID, mem, provenance)
 }
 
@@ -480,7 +484,10 @@ func (s *Service) IngestHook(ev model.HookEvent) error {
 			text = text[:800] + "…"
 		}
 		if strings.TrimSpace(text) != "" {
-			_, _ = s.Remember("failure", fmt.Sprintf("%s failed: %s", ev.ToolName, text), "source", "repo", ss.WorkItem, 0.92, []string{"hook|" + ev.EventType})
+			auth, origin, tainted, _ := extractor.EvaluateOriginTrust(ev.EventType, text, "source")
+			if !tainted {
+				_, _ = s.Remember("failure", fmt.Sprintf("%s failed: %s", ev.ToolName, text), auth, "repo", ss.WorkItem, 0.92, []string{"hook|" + ev.EventType + "|" + string(origin)})
+			}
 		}
 	}
 	if strings.Contains(strings.ToLower(ev.EventType), "prompt") && strings.TrimSpace(ev.Prompt) != "" {
@@ -515,6 +522,9 @@ func (s *Service) ConsolidateHeuristics(sessionID string) error {
 	for _, r := range events {
 		claims := pipeline.ExtractFromText(r.Payload, r.EventType, sessionID, s.Repo.Path)
 		for _, claim := range claims {
+			if claim.Tainted {
+				continue
+			}
 			res := extractor.ResolveConflicts(existing, claim, s.Repo.Revision)
 			for _, upd := range res.UpdatedExisting {
 				_ = s.Store.ImportMemory(s.RepoID, upd, nil)
@@ -656,12 +666,7 @@ func (s *Service) Plan(task, modelName string, budget int) (model.ContextPlan, e
 		}
 	}
 
-	// ═══════════════════════════════════════════════════════════════════════
-	// R18.1 P0: AUTHORITATIVE RETRIEVAL PATH
-	// HybridRetriever is the sole authoritative retrieval engine.
-	// SearchCandidates is only invoked as a bounded fallback when the
-	// authoritative path returns zero candidates.
-	// ═══════════════════════════════════════════════════════════════════════
+	// Merge authoritative hybrid code retrieval with durable memories and active playbook rules.
 	tCandidateStart := time.Now()
 	codes, trace, denseScores, graphScores, err := s.RetrieveEvidenceMemories(context.Background(), task, 25)
 	if err != nil {
@@ -669,18 +674,39 @@ func (s *Service) Plan(task, modelName string, budget int) (model.ContextPlan, e
 	}
 	tCandidateGen := time.Since(tCandidateStart)
 
-	ms := codes
+	ms := make([]model.Memory, 0, len(codes)+20)
+	seenIDs := make(map[string]bool, len(codes)+20)
+	for _, c := range codes {
+		if !seenIDs[c.ID] {
+			seenIDs[c.ID] = true
+			ms = append(ms, c)
+		}
+	}
 	fallbackUsed := false
 	fallbackCandidateCount := 0
 
-	// Bounded legacy fallback: fires ONLY when authoritative hybrid returns 0 candidates.
-	// Hard candidate budget = 15 to prevent unbounded work.
-	if len(codes) == 0 {
-		fallbackCandidates, fErr := s.SearchCandidates(task, 15)
-		if fErr == nil && len(fallbackCandidates) > 0 {
-			ms = fallbackCandidates
+	// Always include durable memories (decisions, constraints, failures, facts) so code hits never drown them out.
+	memCandidates, fErr := s.SearchCandidates(task, 15)
+	if fErr == nil && len(memCandidates) > 0 {
+		for _, m := range memCandidates {
+			if !seenIDs[m.ID] {
+				seenIDs[m.ID] = true
+				ms = append(ms, m)
+			}
+		}
+		if len(codes) == 0 {
 			fallbackUsed = true
-			fallbackCandidateCount = len(fallbackCandidates)
+			fallbackCandidateCount = len(memCandidates)
+		}
+	}
+
+	// Include curated ACE playbook bullets when a repository playbook exists.
+	if pb, pbErr := playbook.Load(s.Repo.Path); pbErr == nil && len(pb.Bullets) > 0 {
+		for _, pm := range pb.ToMemories(10) {
+			if !seenIDs[pm.ID] {
+				seenIDs[pm.ID] = true
+				ms = append(ms, pm)
+			}
 		}
 	}
 
@@ -979,13 +1005,13 @@ func (s *Service) RenderPlan(p model.ContextPlan) string {
 	}
 	b.WriteString("\n")
 	if len(p.StablePrefix) > 0 {
-		b.WriteString("STABLE PREFIX\n")
+		b.WriteString("STABLE PREFIX (cached invariants & symbols)\n")
 		for _, c := range p.StablePrefix {
 			fmt.Fprintf(&b, "- [%s] %s (%d tokens)\n  %s\n", c.Kind, c.ID, c.Tokens, c.Content)
 		}
 	}
 	if len(p.VariableContext) > 0 {
-		b.WriteString("\nVARIABLE CONTEXT\n")
+		b.WriteString("\nACTIVE TAIL (recent state & failures)\n")
 		for _, c := range p.VariableContext {
 			fmt.Fprintf(&b, "- [%s] %s (%d tokens)\n  %s\n", c.Kind, c.ID, c.Tokens, c.Content)
 		}

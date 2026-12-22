@@ -10,21 +10,26 @@ import (
 	"time"
 
 	"contextos/internal/model"
+	"contextos/internal/temporal"
 	"contextos/internal/textutil"
 )
 
 // ExtractedClaim represents a structured claim with bound evidence before persistence.
 type ExtractedClaim struct {
-	Claim       string               `json:"claim"`
-	Kind        string               `json:"kind"` // "decision", "fact", "constraint", "failure", "state"
-	Scope       string               `json:"scope"`
-	Locations   []string             `json:"locations,omitempty"`
-	Evidence    []model.EvidenceItem `json:"evidence"`
-	Authority   string               `json:"authority"`
-	Confidence  float64              `json:"confidence"`
-	Timestamp   time.Time            `json:"timestamp"`
-	IsReversal  bool                 `json:"is_reversal,omitempty"`
-	NegatesTerm string               `json:"negates_term,omitempty"`
+	Claim           string               `json:"claim"`
+	Kind            string               `json:"kind"` // "decision", "fact", "constraint", "failure", "state"
+	Scope           string               `json:"scope"`
+	Locations       []string             `json:"locations,omitempty"`
+	Evidence        []model.EvidenceItem `json:"evidence"`
+	Authority       string               `json:"authority"`
+	OriginEventType string               `json:"origin_event_type,omitempty"`
+	SourceTrust     string               `json:"source_trust,omitempty"`
+	Tainted         bool                 `json:"tainted,omitempty"`
+	TaintReason     string               `json:"taint_reason,omitempty"`
+	Confidence      float64              `json:"confidence"`
+	Timestamp       time.Time            `json:"timestamp"`
+	IsReversal      bool                 `json:"is_reversal,omitempty"`
+	NegatesTerm     string               `json:"negates_term,omitempty"`
 }
 
 var (
@@ -93,6 +98,20 @@ func (p *Pipeline) ExtractFromText(rawText, eventType, sessionID, cwd string) []
 		})
 	}
 
+	applyProvenance := func(claim *ExtractedClaim, requestedAuth string) {
+		auth, origin, tainted, reason := EvaluateOriginTrust(eventType, claim.Claim, requestedAuth)
+		claim.Authority = auth
+		claim.OriginEventType = eventType
+		claim.SourceTrust = string(origin)
+		claim.Tainted = tainted
+		claim.TaintReason = reason
+		if tainted {
+			claim.Confidence = 0.10
+		} else {
+			claim.Confidence = CalibrateConfidence(auth, claim.Evidence)
+		}
+	}
+
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if len(line) < 5 {
@@ -116,12 +135,11 @@ func (p *Pipeline) ExtractFromText(rawText, eventType, sessionID, cwd string) []
 				Scope:       "repository",
 				Locations:   locations,
 				Evidence:    baseEvidence,
-				Authority:   "user",
 				Timestamp:   time.Now().UTC(),
 				IsReversal:  true,
 				NegatesTerm: negates,
 			}
-			claim.Confidence = CalibrateConfidence(claim.Authority, claim.Evidence)
+			applyProvenance(&claim, "user")
 			claims = append(claims, claim)
 			continue
 		}
@@ -129,15 +147,14 @@ func (p *Pipeline) ExtractFromText(rawText, eventType, sessionID, cwd string) []
 		// Check for Decisions
 		if m := reDecision.FindStringSubmatch(line); len(m) > 1 {
 			claim := ExtractedClaim{
-				Claim:      strings.TrimSpace(m[0]),
-				Kind:       "decision",
-				Scope:      "repository",
-				Locations:  locations,
-				Evidence:   baseEvidence,
-				Authority:  "inference",
-				Timestamp:  time.Now().UTC(),
+				Claim:     strings.TrimSpace(m[0]),
+				Kind:      "decision",
+				Scope:     "repository",
+				Locations: locations,
+				Evidence:  baseEvidence,
+				Timestamp: time.Now().UTC(),
 			}
-			claim.Confidence = CalibrateConfidence(claim.Authority, claim.Evidence)
+			applyProvenance(&claim, "inference")
 			claims = append(claims, claim)
 			continue
 		}
@@ -145,15 +162,14 @@ func (p *Pipeline) ExtractFromText(rawText, eventType, sessionID, cwd string) []
 		// Check for Failures / Postmortems
 		if m := reFailure.FindStringSubmatch(line); len(m) > 1 {
 			claim := ExtractedClaim{
-				Claim:      strings.TrimSpace(m[0]),
-				Kind:       "failure",
-				Scope:      "repository",
-				Locations:  locations,
-				Evidence:   baseEvidence,
-				Authority:  "test",
-				Timestamp:  time.Now().UTC(),
+				Claim:     strings.TrimSpace(m[0]),
+				Kind:      "failure",
+				Scope:     "repository",
+				Locations: locations,
+				Evidence:  baseEvidence,
+				Timestamp: time.Now().UTC(),
 			}
-			claim.Confidence = CalibrateConfidence(claim.Authority, claim.Evidence)
+			applyProvenance(&claim, "test")
 			claims = append(claims, claim)
 			continue
 		}
@@ -161,15 +177,14 @@ func (p *Pipeline) ExtractFromText(rawText, eventType, sessionID, cwd string) []
 		// Check for Constraints
 		if m := reConstraint.FindStringSubmatch(line); len(m) > 1 {
 			claim := ExtractedClaim{
-				Claim:      strings.TrimSpace(m[0]),
-				Kind:       "constraint",
-				Scope:      "repository",
-				Locations:  locations,
-				Evidence:   baseEvidence,
-				Authority:  "user",
-				Timestamp:  time.Now().UTC(),
+				Claim:     strings.TrimSpace(m[0]),
+				Kind:      "constraint",
+				Scope:     "repository",
+				Locations: locations,
+				Evidence:  baseEvidence,
+				Timestamp: time.Now().UTC(),
 			}
-			claim.Confidence = CalibrateConfidence(claim.Authority, claim.Evidence)
+			applyProvenance(&claim, "user")
 			claims = append(claims, claim)
 			continue
 		}
@@ -271,6 +286,10 @@ type ConflictResolutionResult struct {
 // ResolveConflicts compares candidate memories against existing memories,
 // invalidating contradicted entries and merging evidence for duplicates.
 func ResolveConflicts(existing []model.Memory, candidate ExtractedClaim, currentRevision string) ConflictResolutionResult {
+	ts := candidate.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
 	candID := generateMemoryID(candidate.Claim, candidate.Kind)
 	candMem := model.Memory{
 		ID:                candID,
@@ -280,25 +299,37 @@ func ResolveConflicts(existing []model.Memory, candidate ExtractedClaim, current
 		Scope:             candidate.Scope,
 		ValidFromRevision: currentRevision,
 		Authority:         candidate.Authority,
+		OriginEventType:   candidate.OriginEventType,
+		SourceTrust:       candidate.SourceTrust,
+		Tainted:           candidate.Tainted,
 		Confidence:        candidate.Confidence,
 		TokenCost:         textutil.EstimateTokens(candidate.Claim),
 		ReuseCount:        1,
 		Locations:         candidate.Locations,
 		Evidence:          candidate.Evidence,
-		Timestamp:         candidate.Timestamp.Format(time.RFC3339),
+		Timestamp:         ts.Format(time.RFC3339),
 	}
+	temporal.EnsureBiTemporalDefaults(&candMem, ts)
 	if len(candidate.Locations) > 0 {
 		candMem.Location = candidate.Locations[0]
 	}
 
 	var updatedExisting []model.Memory
 
+	// Tainted claims must never merge into or supersede existing trusted memories.
+	if candidate.Tainted {
+		return ConflictResolutionResult{
+			NewMemory: candMem,
+			Resolved:  true,
+		}
+	}
+
 	for i := range existing {
 		m := existing[i]
 		// Check for duplicate claim in same scope
 		if strings.EqualFold(m.Scope, candidate.Scope) &&
 			(strings.EqualFold(m.Claim, candidate.Claim) || textutil.Overlap(m.Content, candidate.Claim) > 0.85) {
-			// Merge evidence into existing memory
+			// Merge evidence into existing memory without lowering provenance guarantees.
 			m.ReuseCount++
 			m.LastAccessedAt = time.Now().UTC().Format(time.RFC3339)
 			m.Evidence = mergeEvidence(m.Evidence, candidate.Evidence)
@@ -310,6 +341,11 @@ func ResolveConflicts(existing []model.Memory, candidate ExtractedClaim, current
 				IsDuplicate:     true,
 				Resolved:        true,
 			}
+		}
+
+		// Prevent low-trust claims from invalidating higher-authority memories.
+		if authorityRank(candidate.Authority) < authorityRank(m.Authority) {
+			continue
 		}
 
 		// Check for conflict/reversal:
@@ -328,9 +364,8 @@ func ResolveConflicts(existing []model.Memory, candidate ExtractedClaim, current
 		}
 
 		if isConflict {
-			// Invalidate existing memory without erasing historical record
-			m.InvalidatedAtRevision = currentRevision
-			m.SupersededBy = candID
+			// Close both revision and bi-temporal validity windows while preserving history.
+			temporal.CloseValidityWindow(&m, ts, currentRevision, candID)
 			updatedExisting = append(updatedExisting, m)
 
 			// Point new memory to superseded memory

@@ -18,7 +18,14 @@ type Memory struct {
 	Scope                 string         `json:"scope"`
 	ValidFromRevision     string         `json:"valid_from_revision,omitempty"`
 	InvalidatedAtRevision string         `json:"invalidated_at_revision,omitempty"`
+	ValidAt               string         `json:"valid_at,omitempty"`
+	InvalidAt             string         `json:"invalid_at,omitempty"`
+	CreatedAt             string         `json:"created_at,omitempty"`
+	ExpiredAt             string         `json:"expired_at,omitempty"`
 	Authority             string         `json:"authority"`
+	OriginEventType       string         `json:"origin_event_type,omitempty"`
+	SourceTrust           string         `json:"source_trust,omitempty"`
+	Tainted               bool           `json:"tainted,omitempty"`
 	Confidence            float64        `json:"confidence"`
 	TokenCost             int            `json:"token_cost"`
 	ReuseCount            int            `json:"reuse_count"`

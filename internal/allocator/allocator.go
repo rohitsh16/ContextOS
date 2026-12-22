@@ -105,6 +105,16 @@ func Score(req Request, m model.Memory) model.Candidate {
 	} else {
 		lex = textutil.BM25Score(req.Task, m.Content, req.AvgDocLen)
 	}
+	// Blend fielded code-aware BM25F for camelCase/snake_case symbol matching.
+	if m.Location != "" || strings.HasPrefix(m.ID, "node:") {
+		bm25f := textutil.BM25FScore(req.Task, textutil.FieldedDoc{
+			Path: m.Location,
+			Body: m.Content,
+		}, textutil.DefaultCodeFieldWeights())
+		if bm25f > lex {
+			lex = 0.5*lex + 0.5*bm25f
+		}
+	}
 	// Semantic scoring: check dense scores first, then fallback to feature hash similarity (PR-06).
 	sem := 0.0
 	if req.DenseScores != nil {
@@ -164,13 +174,16 @@ func Score(req Request, m model.Memory) model.Candidate {
 		src = "repository"
 	}
 	reason := "candidate"
+	if m.Tainted {
+		reason = "rejected: tainted provenance"
+	}
 	if hardStale {
 		reason = "rejected: explicitly invalidated"
 	}
 	if auth < policy.MinAuthorityFloor {
 		reason = "rejected: low authority"
 	}
-	if hardStale || auth < policy.MinAuthorityFloor {
+	if m.Tainted || hardStale || auth < policy.MinAuthorityFloor {
 		density = math.Inf(-1)
 	}
 	return model.Candidate{
@@ -310,10 +323,10 @@ func Plan(req Request, ms []model.Memory) model.ContextPlan {
 	if len(cands) == 0 {
 		return model.ContextPlan{Task: req.Task, Budget: req.Budget}
 	}
-	used := 0
-	selected := make([]model.Candidate, 0)
+	// Reserve a bounded invariant slice first to avoid the Compaction Cliff on rules and failures.
+	selected, used := pinInvariantCandidates(cands, req.Budget, 0.35)
 	for i := range cands {
-		if strings.HasPrefix(cands[i].Reason, "rejected:") {
+		if cands[i].Selected || strings.HasPrefix(cands[i].Reason, "rejected:") {
 			continue
 		}
 		if used+cands[i].Tokens <= req.Budget {
@@ -393,25 +406,32 @@ func Plan(req Request, ms []model.Memory) model.ContextPlan {
 		}
 	}
 
-	// Pass 6: partition selected into stable prefix (maximises KV-cache reuse) and variable context.
-	// Stable prefix = invariant decisions/constraints/code/facts; variable = dynamic runtime state.
-	sort.SliceStable(selected, func(i, j int) bool {
-		isStable := func(c model.Candidate) int {
-			if c.Kind == "decision" || c.Kind == "constraint" || c.Kind == "code" || c.Kind == "fact" {
-				return 0
-			}
-			return 1
-		}
-		return isStable(selected[i]) < isStable(selected[j])
-	})
+	// Pass 6: partition into deterministic KV-cacheable stable prefix and U-shaped variable tail.
 	var prefix, variable []model.Candidate
 	for _, c := range selected {
-		if c.Kind == "decision" || c.Kind == "constraint" || c.Kind == "code" || c.Kind == "fact" {
+		if IsStableKind(c.Kind) {
 			prefix = append(prefix, c)
 		} else {
 			variable = append(variable, c)
 		}
 	}
+	sort.SliceStable(prefix, func(i, j int) bool {
+		ri, rj := stableKindRank(prefix[i].Kind), stableKindRank(prefix[j].Kind)
+		if ri != rj {
+			return ri < rj
+		}
+		if prefix[i].Authority != prefix[j].Authority {
+			return prefix[i].Authority > prefix[j].Authority
+		}
+		if prefix[i].Freshness != prefix[j].Freshness {
+			return prefix[i].Freshness > prefix[j].Freshness
+		}
+		return prefix[i].ID < prefix[j].ID
+	})
+	variable = orderVariableUShaped(variable)
+	selected = make([]model.Candidate, 0, len(prefix)+len(variable))
+	selected = append(selected, prefix...)
+	selected = append(selected, variable...)
 	// Sanitize any -Inf/NaN values so JSON serialization is 100% compliant with RFC 8259
 	for i := range cands {
 		if math.IsInf(cands[i].Density, 0) || math.IsNaN(cands[i].Density) {

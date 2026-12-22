@@ -28,7 +28,11 @@ Today's AI coding assistants are powerful, but they have a fundamental limitatio
 - **Token Budget Allocation**: Packs context into a strict token budget (e.g., 4,000 tokens) using marginal-utility knapsack optimization, ensuring you never exceed model limits.
 - **Prompt Cache Friendly**: Partitions context into a stable prefix (decisions, invariants, definitions) and dynamic task state. This maximizes prompt-cache hits with providers like Anthropic and OpenAI, cutting latency and costs.
 - **Cross-Agent Handoff**: Pass tasks between tools with `ctx handoff` — start in Cursor, continue in Claude Code, and pick up in Antigravity without losing state.
-- **Local MCP Server**: Exposes 13 tools and 5 resources over standard input/output (stdio JSON-RPC). No cloud accounts or external API keys needed.
+- **Local MCP Server**: Exposes 15 tools and 5 resources over standard input/output (stdio JSON-RPC). No cloud accounts or external API keys needed.
+- **Knowledge Triage & Compaction Cliff Guard**: Pins high-authority constraints, decisions, and failure warnings inside a reserved budget slice so bulky code snippets or logs never crowd out critical rules.
+- **Provenance Firewall & Bi-Temporal Memory**: Tracks both real-world validity (`valid_at`/`invalid_at`) and system record time (`created_at`/`expired_at`), caps authority by origin, and blocks prompt-injection payloads from untrusted tool output.
+- **ACE Delta Playbook & Sleep-Time Compute**: Evolves structured guidelines incrementally (`ctx playbook`) and runs offline reflection, bi-temporal cleanup, real trace-backed policy tuning, and cache pre-warming (`ctx sleep`).
+- **U-Shaped Prompt Layout & Code-Aware BM25F**: Keeps deterministic invariants and AST symbols in a cache-stable prefix, anchors active failures and state near the end of the prompt, and splits `camelCase`/`snake_case` identifiers for better symbol recall.
 - **Local Web Dashboard**: A built-in web UI (`ctx ui`) to inspect your memory graph, simulate token savings, and monitor active sessions.
 - **Dual Storage Engines**: Uses embedded SQLite by default, or a pure-Go FileStore with zero dependencies and no CGO.
 
@@ -118,6 +122,20 @@ Transfer active context cleanly when switching between models or IDEs:
 ctx handoff -task "Implement Redis failover tests" -target claude -budget 4000
 ```
 
+### Manage the evolving playbook
+Save, review, or mark reusable rules and pitfalls without rewriting old guidance:
+```bash
+ctx playbook -action add -section constraint -content "Keep all function comments to 1-2 lines"
+ctx playbook -action list
+ctx playbook -action render -budget 800
+```
+
+### Run offline sleep-time consolidation
+Reflect recent session events into the playbook, backfill bi-temporal timestamps, tune the policy from real recorded traces, and pre-warm cache for active work:
+```bash
+ctx sleep -prewarm -optimize
+```
+
 ### Open the local visual dashboard
 Launch the web interface to view memories, symbol graphs, and token savings:
 ```bash
@@ -185,11 +203,11 @@ ctx -repo /path/to/repo -mcp
 contextd -repo /path/to/repo -mcp
 ```
 
-### Tools (13)
+### Tools (15)
 
 | Tool | What It Does |
 |---|---|
-| `context_plan` | Selects minimum-sufficient, cache-aware context under a token budget. |
+| `context_plan` | Selects minimum-sufficient, cache-aware context under a token budget (merges code AST, durable memories, and playbook rules). |
 | `context_remember` | Stores an architectural decision, constraint, failure, or fact. |
 | `context_resume` | Recovers active repository state, recent decisions, and open work items. |
 | `context_invalidate` | Invalidates an outdated memory when code changes supersede it. |
@@ -202,6 +220,8 @@ contextd -repo /path/to/repo -mcp
 | `context_event` | Records tool invocations, milestones, and lifecycle events. |
 | `context_stats` | Returns runtime statistics, cache hit rates, and token savings. |
 | `context_trace` | Inspects the latest context allocation decisions and candidate scores. |
+| `context_playbook` | Reads or applies incremental delta updates to the repository ACE playbook. |
+| `context_sleep` | Runs offline reflection, bi-temporal cleanup, trace-backed policy tuning, and cache pre-warming. |
 
 ### Resources (5)
 
@@ -291,6 +311,8 @@ ctx retrieve       -repo PATH -task '...' [-top N]     Run 7-stage candidate ret
 ctx resume         -repo PATH                          Recover active branch & work state
 ctx handoff        -repo PATH -task '...' -target M    Prepare context for another agent
 ctx invalidate     -repo PATH -id MEMORY_ID            Invalidate an obsolete memory
+ctx playbook       -repo PATH [-action list|add|helpful|harmful|render] Manage the ACE delta playbook
+ctx sleep          -repo PATH [-prewarm] [-optimize]   Run offline sleep-time consolidation
 ctx gc             -repo PATH [-keep-days N]           Garbage collect expired traces
 ctx migrate        -to file|sqlite                     Transfer data between storage engines
 ctx work           -repo PATH -title "..."             Start a tracked work item

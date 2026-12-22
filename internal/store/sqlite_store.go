@@ -561,9 +561,19 @@ func (s *SQLiteStore) Remember(repoID string, mem model.Memory, provenance []str
 		tok = textutil.EstimateTokens(mem.Content)
 	}
 	tm := now()
+	if mem.CreatedAt == "" {
+		mem.CreatedAt = tm
+	}
+	if mem.ValidAt == "" {
+		mem.ValidAt = mem.CreatedAt
+	}
+	taintedInt := 0
+	if mem.Tainted {
+		taintedInt = 1
+	}
 
-	_, err := s.DB.Exec(`INSERT OR REPLACE INTO memories(id,repo_id,work_item_id,kind,content,scope,valid_from_revision,invalidated_at_revision,authority,confidence,token_cost,created_at,updated_at,reuse_count,last_accessed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		id, repoID, nil, kind, mem.Content, scope, mem.ValidFromRevision, nullIfEmpty(mem.InvalidatedAtRevision), auth, mem.Confidence, tok, tm, tm, mem.ReuseCount, nullIfEmpty(mem.LastAccessedAt))
+	_, err := s.DB.Exec(`INSERT OR REPLACE INTO memories(id,repo_id,work_item_id,kind,content,scope,valid_from_revision,invalidated_at_revision,valid_at,invalid_at,expired_at,authority,origin_event_type,source_trust,tainted,confidence,token_cost,created_at,updated_at,reuse_count,last_accessed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, repoID, nil, kind, mem.Content, scope, mem.ValidFromRevision, nullIfEmpty(mem.InvalidatedAtRevision), nullIfEmpty(mem.ValidAt), nullIfEmpty(mem.InvalidAt), nullIfEmpty(mem.ExpiredAt), auth, nullIfEmpty(mem.OriginEventType), nullIfEmpty(mem.SourceTrust), taintedInt, mem.Confidence, tok, mem.CreatedAt, tm, mem.ReuseCount, nullIfEmpty(mem.LastAccessedAt))
 	if err != nil {
 		return model.Memory{}, err
 	}
@@ -592,7 +602,7 @@ func (s *SQLiteStore) ListMemories(repoID string, limit int) ([]model.Memory, er
 	if limit <= 0 {
 		limit = 64
 	}
-	rows, err := s.DB.Query(`SELECT id,kind,content,scope,COALESCE(valid_from_revision,''),COALESCE(invalidated_at_revision,''),authority,confidence,token_cost,reuse_count,COALESCE(last_accessed_at,''),COALESCE((SELECT source FROM evidence e WHERE e.memory_id=memories.id ORDER BY e.id DESC LIMIT 1),'') FROM memories WHERE repo_id=? ORDER BY updated_at DESC LIMIT ?`, repoID, limit)
+	rows, err := s.DB.Query(`SELECT id,kind,content,scope,COALESCE(valid_from_revision,''),COALESCE(invalidated_at_revision,''),authority,confidence,token_cost,reuse_count,COALESCE(last_accessed_at,''),COALESCE((SELECT source FROM evidence e WHERE e.memory_id=memories.id ORDER BY e.id DESC LIMIT 1),''),COALESCE(valid_at,''),COALESCE(invalid_at,''),COALESCE(created_at,''),COALESCE(expired_at,''),COALESCE(origin_event_type,''),COALESCE(source_trust,''),COALESCE(tainted,0) FROM memories WHERE repo_id=? ORDER BY updated_at DESC LIMIT ?`, repoID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -615,7 +625,7 @@ func (s *SQLiteStore) SearchMemories(repoID string, task string, limit int) ([]m
 			b.WriteString(t)
 			b.WriteString("*")
 		}
-		rows, err = s.DB.Query(`SELECT m.id,m.kind,m.content,m.scope,COALESCE(m.valid_from_revision,''),COALESCE(m.invalidated_at_revision,''),m.authority,m.confidence,m.token_cost,m.reuse_count,COALESCE(m.last_accessed_at,''),COALESCE((SELECT source FROM evidence e WHERE e.memory_id=m.id ORDER BY e.id DESC LIMIT 1),'') FROM memory_fts f JOIN memories m ON f.memory_id=m.id WHERE m.repo_id=? AND memory_fts MATCH ? LIMIT ?`, repoID, b.String(), limit)
+		rows, err = s.DB.Query(`SELECT m.id,m.kind,m.content,m.scope,COALESCE(m.valid_from_revision,''),COALESCE(m.invalidated_at_revision,''),m.authority,m.confidence,m.token_cost,m.reuse_count,COALESCE(m.last_accessed_at,''),COALESCE((SELECT source FROM evidence e WHERE e.memory_id=m.id ORDER BY e.id DESC LIMIT 1),''),COALESCE(m.valid_at,''),COALESCE(m.invalid_at,''),COALESCE(m.created_at,''),COALESCE(m.expired_at,''),COALESCE(m.origin_event_type,''),COALESCE(m.source_trust,''),COALESCE(m.tainted,0) FROM memory_fts f JOIN memories m ON f.memory_id=m.id WHERE m.repo_id=? AND memory_fts MATCH ? LIMIT ?`, repoID, b.String(), limit)
 	}
 	if err != nil || len(rows) == 0 {
 		return s.ListMemories(repoID, limit)
@@ -633,7 +643,7 @@ func scanMemories(rows []db.Row) []model.Memory {
 		if src == "" {
 			src = "memory:" + r[1]
 		}
-		out = append(out, model.Memory{
+		mem := model.Memory{
 			ID:                    r[0],
 			Kind:                  r[1],
 			Content:               r[2],
@@ -646,13 +656,24 @@ func scanMemories(rows []db.Row) []model.Memory {
 			ReuseCount:            reuse,
 			LastAccessedAt:        r[10],
 			Source:                src,
-		})
+		}
+		if len(r) >= 19 {
+			mem.ValidAt = r[12]
+			mem.InvalidAt = r[13]
+			mem.CreatedAt = r[14]
+			mem.ExpiredAt = r[15]
+			mem.OriginEventType = r[16]
+			mem.SourceTrust = r[17]
+			mem.Tainted = r[18] == "1" || strings.EqualFold(r[18], "true")
+		}
+		out = append(out, mem)
 	}
 	return out
 }
 
 func (s *SQLiteStore) Invalidate(repoID, id, currentRevision string) error {
-	_, err := s.DB.Exec(`UPDATE memories SET invalidated_at_revision=?,updated_at=? WHERE id=? AND repo_id=?`, currentRevision, now(), id, repoID)
+	tm := now()
+	_, err := s.DB.Exec(`UPDATE memories SET invalidated_at_revision=?,invalid_at=COALESCE(invalid_at,?),expired_at=COALESCE(expired_at,?),updated_at=? WHERE id=? AND repo_id=?`, currentRevision, tm, tm, tm, id, repoID)
 	return err
 }
 
@@ -803,12 +824,24 @@ func (s *SQLiteStore) LatestTrace(repoID string) (map[string]any, error) {
 
 func (s *SQLiteStore) ImportMemory(repoID string, mem model.Memory, provenance []string) error {
 	tm := now()
+	created := mem.CreatedAt
+	if created == "" {
+		created = tm
+	}
+	validAt := mem.ValidAt
+	if validAt == "" {
+		validAt = created
+	}
+	taintedInt := 0
+	if mem.Tainted {
+		taintedInt = 1
+	}
 	tok := mem.TokenCost
 	if tok <= 0 {
 		tok = textutil.EstimateTokens(mem.Content)
 	}
-	_, err := s.DB.Exec(`INSERT OR REPLACE INTO memories(id,repo_id,work_item_id,kind,content,scope,valid_from_revision,invalidated_at_revision,authority,confidence,token_cost,created_at,updated_at,reuse_count,last_accessed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		mem.ID, repoID, nil, mem.Kind, mem.Content, mem.Scope, mem.ValidFromRevision, nullIfEmpty(mem.InvalidatedAtRevision), mem.Authority, mem.Confidence, tok, tm, tm, mem.ReuseCount, nullIfEmpty(mem.LastAccessedAt))
+	_, err := s.DB.Exec(`INSERT OR REPLACE INTO memories(id,repo_id,work_item_id,kind,content,scope,valid_from_revision,invalidated_at_revision,valid_at,invalid_at,expired_at,authority,origin_event_type,source_trust,tainted,confidence,token_cost,created_at,updated_at,reuse_count,last_accessed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		mem.ID, repoID, nil, mem.Kind, mem.Content, mem.Scope, mem.ValidFromRevision, nullIfEmpty(mem.InvalidatedAtRevision), nullIfEmpty(validAt), nullIfEmpty(mem.InvalidAt), nullIfEmpty(mem.ExpiredAt), mem.Authority, nullIfEmpty(mem.OriginEventType), nullIfEmpty(mem.SourceTrust), taintedInt, mem.Confidence, tok, created, tm, mem.ReuseCount, nullIfEmpty(mem.LastAccessedAt))
 	if err != nil {
 		return err
 	}

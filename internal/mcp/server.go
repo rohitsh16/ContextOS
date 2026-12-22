@@ -12,8 +12,9 @@ import (
 	"time"
 
 	"contextos/internal/dreamrsi"
-	"contextos/internal/model"
+	"contextos/internal/playbook"
 	"contextos/internal/server"
+	"contextos/internal/sleeptime"
 )
 
 // Request conforms to standard JSON-RPC 2.0 with optional MCP _meta.
@@ -171,6 +172,17 @@ func allTools() []ToolDefinition {
 			}, "task"),
 		},
 		{
+			Name:        "context_playbook",
+			Description: "Read or update the repository's evolving ACE delta playbook (strategy, constraint, pitfall, verification)",
+			InputSchema: schema(map[string]any{
+				"action":  prop("string"),
+				"section": prop("string"),
+				"content": prop("string"),
+				"id":      prop("string"),
+				"budget":  prop("integer"),
+			}),
+		},
+		{
 			Name:        "context_remember",
 			Description: "Persist durable engineering knowledge",
 			InputSchema: schema(map[string]any{"kind": prop("string"), "content": prop("string"), "authority": prop("string")}, "kind", "content"),
@@ -198,6 +210,16 @@ func allTools() []ToolDefinition {
 			Name:        "context_session_start",
 			Description: "Start an agent session",
 			InputSchema: schema(map[string]any{"agent": prop("string"), "work_item": prop("string")}),
+		},
+		{
+			Name:        "context_sleep",
+			Description: "Run offline sleep-time consolidation: reflect events into the playbook, reconcile bi-temporal windows, tune policy from real traces, and pre-warm cache",
+			InputSchema: schema(map[string]any{
+				"prewarm":    prop("boolean"),
+				"optimize":   prop("boolean"),
+				"max_events": prop("integer"),
+				"max_traces": prop("integer"),
+			}),
 		},
 		{
 			Name:        "context_stats",
@@ -507,6 +529,67 @@ func (m *MCP) Handle(q Request) Response {
 			pol := m.S.ActivePolicy
 			return textOK(q.ID, pol)
 
+		case "context_playbook":
+			action, _ := a["action"].(string)
+			if action == "" {
+				action = "list"
+			}
+			pb, err := playbook.Load(m.S.Repo.Path)
+			if err != nil {
+				return errInternal(q.ID, err.Error())
+			}
+			switch strings.ToLower(action) {
+			case "list":
+				return textOK(q.ID, pb.ActiveBullets())
+			case "render":
+				budget := 800
+				if x, ok := a["budget"].(float64); ok && x > 0 {
+					budget = int(x)
+				}
+				return textOK(q.ID, map[string]any{"rendered": pb.Render(budget)})
+			case "add", "helpful", "reinforce", "harmful", "penalize":
+				opAction := strings.ToLower(action)
+				if opAction == "helpful" {
+					opAction = "reinforce"
+				} else if opAction == "harmful" {
+					opAction = "penalize"
+				}
+				sec, _ := a["section"].(string)
+				content, _ := a["content"].(string)
+				id, _ := a["id"].(string)
+				rep := pb.ApplyDeltas([]playbook.DeltaOp{{
+					Action:      opAction,
+					ID:          id,
+					Section:     playbook.Section(sec),
+					Content:     content,
+					OriginEvent: "user_turn",
+					Authority:   "user",
+					Revision:    m.S.Repo.Revision,
+				}})
+				if err := pb.Save(m.S.Repo.Path); err != nil {
+					return errInternal(q.ID, err.Error())
+				}
+				return textOK(q.ID, rep)
+			default:
+				return errInvalidParams(q.ID, "Unknown playbook action: "+action)
+			}
+
+		case "context_sleep":
+			opts := sleeptime.DefaultOptions()
+			if pw, ok := a["prewarm"].(bool); ok {
+				opts.Prewarm = pw
+			}
+			if op, ok := a["optimize"].(bool); ok {
+				opts.Optimize = op
+			}
+			if me, ok := a["max_events"].(float64); ok && me > 0 {
+				opts.MaxEvents = int(me)
+			}
+			if mt, ok := a["max_traces"].(float64); ok && mt > 0 {
+				opts.MaxTraces = int(mt)
+			}
+			return textOK(q.ID, sleeptime.RunCycle(m.S, opts))
+
 		case "context_dream_optimize":
 			gens := 15
 			pop := 8
@@ -516,18 +599,13 @@ func (m *MCP) Handle(q Request) Response {
 			if p, ok := a["population"].(float64); ok && p > 0 {
 				pop = int(p)
 			}
-			scenarios := []dreamrsi.SimulationScenario{
-				{
-					ID:     "task-mcp-active",
-					Task:   "active repo exploration",
-					Budget: m.S.DefaultBudget,
-					Candidates: []model.Candidate{
-						{ID: "c1", Content: "PrimaryDirective", Tokens: 60, Semantic: 0.9, Lexical: 0.8, Authority: 0.95, Evidence: 1.0},
-						{ID: "c2", Content: "SecondaryHelper", Tokens: 100, Semantic: 0.4, Lexical: 0.3, Authority: 0.75, Evidence: 0.5},
-					},
-					RequiredEvidence: []string{"PrimaryDirective"},
-					BaselineTokens:   400,
-				},
+			scenarios := sleeptime.HarvestScenarios(m.S, 50)
+			if len(scenarios) == 0 {
+				return textOK(q.ID, map[string]any{
+					"status":   "skipped",
+					"reason":   "no recorded context traces available yet; run context_plan or ctx plan first",
+					"baseline": m.S.ActivePolicy,
+				})
 			}
 			sim := dreamrsi.NewReplaySimulator(scenarios)
 			cfg := dreamrsi.DefaultOptimizerConfig()
